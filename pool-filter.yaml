@@ -14,10 +14,8 @@ substitutions:
   rs485_rx_pin: "9"
   # Скорость RS485-стороны головки/моста. 19200 8N1 — значение, проверенное на ABF-24010018.
   rs485_baud: "19200"
-  # Опрос регистров (давление, позиция, уставка) — раз в минуту.
+  # Опрос регистров (давление, текущий режим, уставка) — раз в минуту.
   poll_interval: "60s"
-  # Wake за 1 с до опроса (меньше poll_interval на 1 секунду).
-  wake_interval: "59s"
   # Диапазон уставки давления промывки, кПа — из конфига головки (0..230).
   trigger_min: "0"
   trigger_max: "230"
@@ -72,18 +70,14 @@ modbus_controller:
     address: 0x01            # все кадры головки идут на unit id 1
     update_interval: ${poll_interval}
     max_cmd_retries: 2
-    # Головка спит и не отвечает на чтение: опрос раз в 2 цикла. Записи (в т.ч. wake) идут и так.
-    offline_skip_updates: 1
-    on_online:
-      then:
-        - binary_sensor.template.publish:
-            id: head_online
-            state: ON
+    # Головка спит и не отвечает на чтение. Как только она offline — будим сразу,
+    # следующий опрос уже проходит.
+    offline_skip_updates: 0
+    # Головка перестала отвечать — будим её (state публикуется лямбдой binary_sensor ниже)
     on_offline:
       then:
-        - binary_sensor.template.publish:
-            id: head_online
-            state: OFF
+        - lambda: |-
+            id(head_wake).set_level(1);   // multiply: 10 → в регистр уходит 10
 
 time:
   # Время из Home Assistant (с таймзоной HA) — нужно для синхронизации часов головки
@@ -92,34 +86,31 @@ time:
 
 output:
   # Пробуждение головки: регистр 0x0004 = 10 (FC 06) = кадр 01 06 00 04 00 0A 48 0C.
-  # Только запись, в HA не публикуется.
+  # output::FloatOutput::set_level() обрезает значение до 0..1, поэтому multiply: 10 и
+  # вызов set_level(1) → в регистр уходит 10. Только запись, в HA не публикуется.
   - platform: modbus_controller
     modbus_controller_id: filter_controller
     id: head_wake
     address: 0x0004
     register_type: holding
     value_type: U_WORD
-
-interval:
-  # Пробуждение за 1 с до опроса: сначала wake, потом чтение.
-  - interval: ${wake_interval}
-    then:
-      - lambda: |-
-          id(head_wake).set_level(10);
+    multiply: 10
 
 select:
-  # 6 позиций головки: запись 0x0014 (FC 06). Фактическое положение читается из 0x0013.
+  # 6 позиций головки: обратная связь — чтение 0x0013, запись — 0x0014 в write_lambda.
   - platform: modbus_controller
     modbus_controller_id: filter_controller
     id: filter_mode
     name: "Pool filter mode"
-    address: 0x0014
+    address: 0x0013            # откуда берётся текущий режим (обратная связь)
     value_type: U_WORD
     optimistic: true
-    # Перед записью режима отправляется wake (встаёт в очередь хаба раньше кадра записи).
+    # Wake нужен только если головка не отвечает: бодрствующая головка отвергает запись
+    # 0x0004 исключением 3 (illegal data address), поэтому будим только по offline.
     write_lambda: |-
-      id(head_wake).set_level(10);
-      return value;
+      if (id(filter_controller).get_module_offline()) id(head_wake).set_level(1);
+      item->write_single_register(0x0014, value);
+      return {};
     optionsmap:
       "Filter": 1
       "Backwash": 2
@@ -136,9 +127,9 @@ number:
     address: 0x0017
     register_type: holding
     value_type: U_WORD
-    # Перед записью уставки отправляется wake.
+    # Wake только если головка не отвечает (бодрствующая отвергает 0x0004 исключением 3).
     write_lambda: |-
-      id(head_wake).set_level(10);
+      if (id(filter_controller).get_module_offline()) id(head_wake).set_level(1);
       return x;
     min_value: ${trigger_min}
     max_value: ${trigger_max}
@@ -158,16 +149,6 @@ sensor:
     device_class: pressure
     accuracy_decimals: 0
 
-  # Фактическая позиция головки, регистр 0x0013 (кадр 01 03 00 13 00 01), 1..6
-  - platform: modbus_controller
-    modbus_controller_id: filter_controller
-    name: "Pool filter position (1-6)"
-    address: 0x0013
-    register_type: holding
-    value_type: U_WORD
-    icon: "mdi:tube"
-    accuracy_decimals: 0
-
 binary_sensor:
   # Головка отвечает на Modbus (false = спит/не в сети/нет кабеля)
   - platform: template
@@ -175,13 +156,15 @@ binary_sensor:
     id: head_online
     device_class: connectivity
     entity_category: diagnostic
+    lambda: |-
+      return !id(filter_controller).get_module_offline();
 
 button:
   - platform: restart
     name: "Restart ESP32"
 
   # Синхронизация часов головки: FC 16 на 0x0020, 3 регистра =
-  # (год, месяц), (день, час), (минута, секунда). Wake отправляется первым кадром.
+  # (год, месяц), (день, час), (минута, секунда). Wake — только если головка не отвечает.
   - platform: template
     name: "Sync filter head clock"
     on_press:
@@ -189,11 +172,15 @@ button:
           condition:
             lambda: 'return id(ha_clock).now().is_valid();'
           then:
-            - modbus_client.write_single_register:
-                modbus_id: filter_modbus_hub
-                address: 0x01
-                start_address: 0x0004
-                value: 0x000A
+            - if:
+                condition:
+                  lambda: 'return id(filter_controller).get_module_offline();'
+                then:
+                  - modbus_client.write_single_register:
+                      modbus_id: filter_modbus_hub
+                      address: 0x01
+                      start_address: 0x0004
+                      value: 0x000A
             - modbus_client.write_multiple_registers:
                 modbus_id: filter_modbus_hub
                 address: 0x01
